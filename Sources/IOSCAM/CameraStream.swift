@@ -114,7 +114,7 @@ final class CameraStream: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         guard let raw = UserDefaults.standard.dictionary(forKey: BITRATE_OVERRIDE_DEFAULTS_KEY),
               let num = raw[modeKey] as? NSNumber else { return nil }
         let v = num.doubleValue
-        return (v.isFinite && v >= 1 && v <= 1000) ? v : nil
+        return (v.isFinite && v >= MIN_BITRATE_MBPS && v <= MAX_BITRATE_MBPS) ? v : nil
     }
 
     private func storeBitrateOverride(_ mbps: Double, for modeKey: String) {
@@ -222,7 +222,7 @@ final class CameraStream: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     }
 
     func runtimeBitrate(_ mbps: Double) -> Bool {
-        guard mbps.isFinite, mbps >= 1, mbps <= 1000 else { return false }
+        guard mbps.isFinite, mbps >= MIN_BITRATE_MBPS, mbps <= MAX_BITRATE_MBPS else { return false }
         let bps = Int((mbps * 1_000_000).rounded())
         guard let enc = currentEncoder() else { return false }
         enc.setBitrate(bps)
@@ -483,8 +483,8 @@ final class CameraStream: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         statsTimer = t
     }
 
-    // Keep the selected bitrate as the ceiling. Adapt only after sustained
-    // transport pressure, and recover gradually once the queue clears.
+    // Keep the selected bitrate as the ceiling. Back off toward 5 Mb/s when
+    // receiver queues fill or frames are skipped, then recover after queues clear.
     private func adjustBitrateForNetwork() {
         guard let pressure = currentServer()?.sampleNetworkPressure(),
               let enc = currentEncoder() else { return }
@@ -496,21 +496,29 @@ final class CameraStream: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
             congestedTicks += 1
             stableTicks = 0
             if congestedTicks >= 2 {
-                next = max(min(10, target), old * 0.75)
+                // Small periodic steps avoid visible quality pumping while
+                // still backing off quickly when the receiver queue fills.
+                next = max(MIN_BITRATE_MBPS, old * 0.90)
                 congestedTicks = 0
             }
         } else {
             congestedTicks = 0
             stableTicks += 1
-            if stableTicks >= 10 {
-                next = min(target, old * 1.08 + 1)
+            if stableTicks >= 5 {
+                // Recover slowly so bitrate does not oscillate around the
+                // network's sustainable capacity.
+                next = min(target, old * 1.03 + 0.25)
                 stableTicks = 0
             }
         }
-        if abs(next - old) >= 1 { effectiveBitrateMbps = next }
+        if abs(next - old) >= 0.1 { effectiveBitrateMbps = min(target, max(MIN_BITRATE_MBPS, next)) }
+        let effective = effectiveBitrateMbps
         metricsLock.unlock()
-        if abs(next - old) >= 1 {
-            enc.setBitrate(Int((next * 1_000_000).rounded()))
+        if abs(next - old) >= 0.1 {
+            enc.setBitrate(Int((effective * 1_000_000).rounded()))
+            DispatchQueue.main.async { [weak self] in
+                self?.bitrateSummary = String(format: "%.0f Mb/s", effective)
+            }
         }
     }
 

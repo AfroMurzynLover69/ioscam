@@ -5,6 +5,7 @@ import VideoToolbox
 import Network
 import CoreMedia
 import UIKit
+
 @main
 struct IOSCAMApp: SwiftUI.App {
     var body: some Scene {
@@ -88,9 +89,9 @@ struct SettingsView: View {
                     .onChange(of: selectedFps) { _, _ in applyMode() }
                 }
 
-                Section("Bitrate (Mb/s)") {
+                Section("Bitrate auto (5–1000 Mb/s)") {
                     HStack {
-                        TextField("np. 20", text: $bitrateText)
+                        TextField("Limit, np. 1000", text: $bitrateText)
                             .keyboardType(.decimalPad)
                             .focused($bitrateFocused)
                         Button("Zastosuj") {
@@ -103,6 +104,9 @@ struct SettingsView: View {
                         .buttonStyle(.borderedProminent)
                     }
                     Text("Aktualny: \(stream.bitrateSummary)")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                    Text("To ustawienie jest limitem maksymalnym. Przy zacinaniu obrazu bitrate spada automatycznie; po ustabilizowaniu połączenia rośnie stopniowo.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
@@ -139,4 +143,3 @@ struct SettingsView: View {
         }
     }
 }
-

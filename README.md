@@ -11,7 +11,7 @@ Standalone iOS camera streamer for Iriun Webcam.
 - Native iOS camera image processing only: no software beauty filters, frames go straight from the camera to the HEVC encoder
 - HTTP command API on port 4700, enabled by default and switchable in Settings (no web panel)
 - Multiple video clients are supported. Video is encoded once and shared across receivers. Each receiver has a bounded send queue; slow receivers may skip frames until the next keyframe. Encoding is idle when there are no video receivers. Network bandwidth still grows with the number of receivers.
-- The selected bitrate is the ceiling. Sustained congestion affecting most receivers lowers the encoder bitrate, which then rises gradually after the queues clear. `/status` reports `bitrate.effectiveMbps` and `metrics.encoderTargetMbps`. TCP is used for compatibility with Iriun receivers.
+- Auto bitrate runs from 5 to 1000 Mb/s. The selected bitrate is the ceiling: sustained congestion detected through receiver queue pressure and skipped frames lowers the encoder bitrate in 10% steps (down to 5 Mb/s), then raises it in small steps after the queues clear. `/status` reports `bitrate.effectiveMbps` and `metrics.encoderTargetMbps`. TCP is used for compatibility with Iriun receivers.
 
 Exposure, focus and white balance are left to iOS native automatic modes (the app does not force EV bias, HDR or face-driven AE). Manual overrides are still available through the local API, e.g. `GET /camera?exposureBias=-0.3` if highlights need protection; their state is visible in `GET /status` under `camera`.
 

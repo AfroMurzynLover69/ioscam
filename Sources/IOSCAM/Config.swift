@@ -37,6 +37,8 @@ let VIDEO_MODES: [String: VideoMode] = [
     "4k60": VideoMode(key: "4k60", width: 3840, height: 2160, fps: 60, mbps: 5.0),
 ]
 let DEFAULT_VIDEO_MODE = "720p30"
+let MIN_BITRATE_MBPS = 5.0
+let MAX_BITRATE_MBPS = 1000.0
 let VIDEO_MODE_DEFAULTS_KEY = "iriun.v2.videoMode"
 // Tryby kontroli bitrate'u VideoToolbox:
 //  std_cbr      - standardowy rate control + ConstantBitRate (domyslny: zdejmuje limit ~110 Mb/s z low-latency RC)
