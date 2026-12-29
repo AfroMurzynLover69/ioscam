@@ -449,6 +449,9 @@ final class CameraStream: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     private var prevEncodedFrames = 0
     private var lastMetrics: [String: Any] = [:]
     private var runtimeBitrateMbps: Double = VIDEO_MODES[DEFAULT_VIDEO_MODE]!.mbps
+    private var effectiveBitrateMbps: Double = VIDEO_MODES[DEFAULT_VIDEO_MODE]!.mbps
+    private var congestedTicks = 0
+    private var stableTicks = 0
     private let logLock = UnfairLock()
     private var logs: [String] = []
 
@@ -545,7 +548,12 @@ final class CameraStream: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         guard let enc = currentEncoder() else { return false }
         enc.setBitrate(bps)
         DispatchQueue.main.async { [weak self] in self?.bitrateSummary = "\(Int(mbps)) Mb/s" }
-        metricsLock.lock(); runtimeBitrateMbps = mbps; metricsLock.unlock()
+        metricsLock.lock()
+        runtimeBitrateMbps = mbps
+        effectiveBitrateMbps = mbps
+        congestedTicks = 0
+        stableTicks = 0
+        metricsLock.unlock()
         let modeKey = currentMode().key
         storeBitrateOverride(mbps, for: modeKey)
         logEvent("bitrate -> \(mbps) Mb/s (tryb \(modeKey), max zapamietany)")
@@ -775,6 +783,7 @@ final class CameraStream: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         metricsLock.lock()
         let metrics = lastMetrics
         let runtime = runtimeBitrateMbps
+        let effective = effectiveBitrateMbps
         let wd = watchdogInfo
         metricsLock.unlock()
         let enc = currentEncoder()
@@ -829,6 +838,8 @@ final class CameraStream: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         let rate: [String: Any] = [
             "fixedMbps": activeMode.mbps,
             "runtimeMbps": runtime,
+            "effectiveMbps": effective,
+            "adaptive": true,
         ]
         let micObj = currentMic()
         let audioInfo: [String: Any] = [
@@ -1081,6 +1092,9 @@ final class CameraStream: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         prevCapturedFrames = 0; prevEncodedFrames = 0
         lastMetrics = [:]
         runtimeBitrateMbps = activeMbps
+        effectiveBitrateMbps = activeMbps
+        congestedTicks = 0
+        stableTicks = 0
         metricsLock.unlock()
         let nowUp = ProcessInfo.processInfo.systemUptime
         watchdogLock.lock()
@@ -1136,6 +1150,37 @@ final class CameraStream: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         statsTimer = t
     }
 
+    // Keep the selected bitrate as the ceiling. Adapt only after sustained
+    // transport pressure, and recover gradually once the queue clears.
+    private func adjustBitrateForNetwork() {
+        guard let pressure = currentServer()?.sampleNetworkPressure(),
+              let enc = currentEncoder() else { return }
+        metricsLock.lock()
+        let target = runtimeBitrateMbps
+        let old = effectiveBitrateMbps
+        var next = old
+        if pressure {
+            congestedTicks += 1
+            stableTicks = 0
+            if congestedTicks >= 2 {
+                next = max(min(10, target), old * 0.75)
+                congestedTicks = 0
+            }
+        } else {
+            congestedTicks = 0
+            stableTicks += 1
+            if stableTicks >= 10 {
+                next = min(target, old * 1.08 + 1)
+                stableTicks = 0
+            }
+        }
+        if abs(next - old) >= 1 { effectiveBitrateMbps = next }
+        metricsLock.unlock()
+        if abs(next - old) >= 1 {
+            enc.setBitrate(Int((next * 1_000_000).rounded()))
+        }
+    }
+
     private func updateHud() {
         let cpu = cpuUsagePercent()
         let (ramUsed, ramTotal) = ramUsageMB()
@@ -1158,6 +1203,10 @@ final class CameraStream: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         metricsLock.unlock()
 
         // Najpierw watchdog (moze wymienic enkoder albo zlecic pelny restart), potem statystyki.
+        adjustBitrateForNetwork()
+        metricsLock.lock()
+        let encoderTargetMbps = effectiveBitrateMbps
+        metricsLock.unlock()
         let encHealth = currentEncoder()?.health() ?? [:]
         let encoderExpected = currentServer()?.shouldEncode() ?? false
         runWatchdog(fpsCam: fpsCam, fpsEnc: fpsEnc, target: currentMode().fps, encHealth: encHealth, encoderExpected: encoderExpected)
@@ -1181,6 +1230,7 @@ final class CameraStream: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
             "targetFps": targetFps,
             "latencyMs": lat,
             "mbps": mbps,
+            "encoderTargetMbps": encoderTargetMbps,
             "cpuPct": cpu,
             "ramUsedMB": ramUsed,
             "ramTotalMB": ramTotal,
@@ -2407,6 +2457,16 @@ final class IriunServer {
         queue.sync { clients.map { $0.info() } + audioClients.map { $0.info() } }
     }
 
+    // Sample on the stats timer, off the network queue. A single slow
+    // receiver should not lower quality for healthy receivers.
+    func sampleNetworkPressure() -> Bool? {
+        queue.sync {
+            guard !activeClients.isEmpty else { return nil }
+            let congested = activeClients.reduce(0) { $0 + ($1.samplePressure() ? 1 : 0) }
+            return congested * 2 > activeClients.count
+        }
+    }
+
     fileprivate func noteWriteFailure() {
         onWriteFailure()
     }
@@ -2584,6 +2644,7 @@ final class IriunServer {
         private var inFlightFrames = 0
         private let maxInFlightFrames = 6
         private var skippedFrames = 0
+        private var sampledSkips: Int?
         private var audioInFlight = 0
         private var audioPacketsSent = 0
         private let maxAudioInFlight = 4
@@ -2604,6 +2665,11 @@ final class IriunServer {
         var peerHost: String? { IriunServer.host(of: conn) }
         var isVideoActive: Bool { video && !stopped }
         func requireKeyFrame() { waitKey = true }
+        func samplePressure() -> Bool {
+            defer { sampledSkips = skippedFrames }
+            guard let previous = sampledSkips else { return false }
+            return skippedFrames - previous > 1 || inFlightFrames >= 4
+        }
         func peerInfo() -> String { peer }
 
         func start() {
