@@ -36,9 +36,8 @@ private let VIDEO_MODES: [String: VideoMode] = [
     "4k30": VideoMode(key: "4k30", width: 3840, height: 2160, fps: 30, mbps: 60.0),
     "4k60": VideoMode(key: "4k60", width: 3840, height: 2160, fps: 60, mbps: 5.0),
 ]
-private let DEFAULT_VIDEO_MODE = "1080p30"
+private let DEFAULT_VIDEO_MODE = "720p30"
 private let VIDEO_MODE_DEFAULTS_KEY = "iriun.v2.videoMode"
-private let VIDEO_MODE_DEFAULT_MIGRATION_KEY = "iriun.v2.videoMode.default1080p30v2"
 // Tryby kontroli bitrate'u VideoToolbox:
 //  std_cbr      - standardowy rate control + ConstantBitRate (domyslny: zdejmuje limit ~110 Mb/s z low-latency RC)
 //  std_abr      - standardowy rate control + AverageBitRate (bez DataRateLimits)
@@ -138,14 +137,16 @@ struct SettingsView: View {
                         .foregroundStyle(.secondary)
                 }
 
-                Section("Mikrofon") {
-                    Toggle("Wysyłaj mikrofon do PC", isOn: .constant(true))
-                        .disabled(true)
-                        .foregroundStyle(.secondary)
-                    Text("Mikrofon jest zawsze włączony — tej opcji nie można wyłączyć.")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                    Text("Mono PCM 48 kHz s16le, dedykowany kanał audio (typ 0x0C). Trafia do sterownika „Microphone (Iriun Webcam)”.")
+                Section("Dźwięk i API") {
+                    Toggle("Wysyłaj mikrofon do PC", isOn: Binding(
+                        get: { stream.micEnabled },
+                        set: { _ = stream.setMicEnabled($0 ? "on" : "off") }
+                    ))
+                    Toggle("Lokalne API HTTP", isOn: Binding(
+                        get: { stream.apiEnabled },
+                        set: { stream.setAPIEnabled($0) }
+                    ))
+                    Text("API działa w sieci lokalnej na porcie 4700.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
@@ -211,15 +212,7 @@ struct SettingsView: View {
         }
     }
 
-    private var modeBitrate: String {
-        switch stream.videoModeKey {
-        case "4k60": return "5 Mb/s"
-        case "4k30": return "60 Mb/s"
-        case "720p60": return "150 Mb/s"
-        case "720p30": return "300 Mb/s"
-        default: return "10 Mb/s"
-        }
-    }
+    private var modeBitrate: String { stream.bitrateSummary }
 
 }
 
@@ -257,7 +250,9 @@ final class CameraStream: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     @Published var hardwareLines: [String] = []
     @Published var hudLines: [String] = []
     @Published var diagLines: [String] = []
-    @Published var micEnabled = true
+    @Published private(set) var micEnabled = true
+    @Published private(set) var apiEnabled = true
+    @Published private(set) var bitrateSummary = "300 Mb/s"
 
     // Tryb wideo (1080p30 / 1080p60 / 4k30 / 4k60) – stan do UI; wybor trzymany w UserDefaults.
     @Published var videoModeKey = DEFAULT_VIDEO_MODE
@@ -266,13 +261,14 @@ final class CameraStream: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
 
     override init() {
         super.init()
-        // Jednorazowa migracja: po aktualizacji aplikacja ma wystartowac w 1080p30
-        // (poprzednie zapisane tryby, w tym stare domyslne 720p30/720p60/4K60/1080p60, sa czyszczone).
-        if !UserDefaults.standard.bool(forKey: VIDEO_MODE_DEFAULT_MIGRATION_KEY) {
-            UserDefaults.standard.set(true, forKey: VIDEO_MODE_DEFAULT_MIGRATION_KEY)
-            if UserDefaults.standard.string(forKey: VIDEO_MODE_DEFAULTS_KEY) != DEFAULT_VIDEO_MODE {
-                UserDefaults.standard.removeObject(forKey: VIDEO_MODE_DEFAULTS_KEY)
-            }
+        // Apply the requested initial profile once when upgrading from older builds.
+        let profileMigration = "iriun.v2.profile720p30v1"
+        if !UserDefaults.standard.bool(forKey: profileMigration) {
+            UserDefaults.standard.set(DEFAULT_VIDEO_MODE, forKey: VIDEO_MODE_DEFAULTS_KEY)
+            var overrides = UserDefaults.standard.dictionary(forKey: BITRATE_OVERRIDE_DEFAULTS_KEY) ?? [:]
+            overrides.removeValue(forKey: DEFAULT_VIDEO_MODE)
+            UserDefaults.standard.set(overrides, forKey: BITRATE_OVERRIDE_DEFAULTS_KEY)
+            UserDefaults.standard.set(true, forKey: profileMigration)
         }
         if let saved = UserDefaults.standard.string(forKey: VIDEO_MODE_DEFAULTS_KEY) {
             if let m = VIDEO_MODES[saved] {
@@ -283,10 +279,9 @@ final class CameraStream: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
                 UserDefaults.standard.removeObject(forKey: VIDEO_MODE_DEFAULTS_KEY)
             }
         }
-        // Mikrofon jest zawsze wlaczony – stary zapis wylaczenia jest ignorowany i czyszczony.
-        micWanted = true
-        micEnabled = true
-        UserDefaults.standard.removeObject(forKey: MIC_LEGACY_DEFAULTS_KEY)
+        micWanted = UserDefaults.standard.object(forKey: MIC_LEGACY_DEFAULTS_KEY) as? Bool ?? true
+        micEnabled = micWanted
+        apiEnabled = UserDefaults.standard.object(forKey: "iriun.v2.apiEnabled") as? Bool ?? true
         if let savedRc = UserDefaults.standard.string(forKey: RATE_CONTROL_DEFAULTS_KEY),
            RATE_CONTROL_MODES.contains(savedRc) {
             rateControlMode = savedRc
@@ -323,25 +318,26 @@ final class CameraStream: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         audioLock.lock(); defer { audioLock.unlock() }; return mic
     }
 
-    /// Mikrofon jest na stale wlaczony – opcja w Ustawieniach jest zablokowana (zaslepiona).
-    /// Przyjmujemy tylko wlaczenie; proby wylaczenia (GET /mic?on=0|toggle) sa odrzucane.
     @discardableResult
     func setMicEnabled(_ raw: String) -> Bool {
-        let v = raw.lowercased()
-        switch v {
-        case "on", "1", "true", "yes":
-            audioLock.lock(); micWanted = true; audioLock.unlock()
-            DispatchQueue.main.async { [weak self] in self?.micEnabled = true }
-            sessionQueue.async { [weak self] in
-                guard let self else { return }
-                if self.isRunning() && self.currentMic() == nil {
-                    self.startMicrophone()
-                }
-            }
-            return true
-        default:
-            return false
+        let value: Bool
+        switch raw.lowercased() {
+        case "on", "1", "true", "yes": value = true
+        case "off", "0", "false", "no": value = false
+        default: return false
         }
+        audioLock.lock(); micWanted = value; audioLock.unlock()
+        UserDefaults.standard.set(value, forKey: MIC_LEGACY_DEFAULTS_KEY)
+        DispatchQueue.main.async { [weak self] in self?.micEnabled = value }
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            if self.isMicWanted() && self.isRunning() {
+                if self.currentMic() == nil { self.startMicrophone() }
+            } else {
+                self.stopMicrophone()
+            }
+        }
+        return true
     }
 
     private func startMicrophone() {
@@ -430,6 +426,7 @@ final class CameraStream: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         let apply = { [weak self] in
             guard let self else { return }
             self.videoModeKey = m.key
+            self.bitrateSummary = "\(Int(self.effectiveBitrateMbps(for: m))) Mb/s"
         }
         if Thread.isMainThread { apply() } else { DispatchQueue.main.async(execute: apply) }
     }
@@ -487,25 +484,7 @@ final class CameraStream: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
             guard let self else { return }
             UIApplication.shared.isIdleTimerDisabled = true
             self.scheduleAutoDim()
-            if self.api == nil {
-                let srv = StatusAPI(
-                    port: 4700,
-                    snapshot: { [weak self] in self?.apiStatus() ?? ["ok": false] },
-                    onTorch: { [weak self] raw in self?.torchCommand(raw) ?? false },
-                    onBitrate: { [weak self] mbps in self?.runtimeBitrate(mbps) ?? false },
-                    onStab: { [weak self] raw in self?.stabCommand(raw) ?? false },
-                    onCamera: { [weak self] values in self?.cameraCommand(values) ?? false },
-                    onKeyFrame: { [weak self] in self?.requestKeyFrame() ?? false },
-                    onStream: { [weak self] raw in self?.streamCommand(raw) ?? false },
-                    onMic: { [weak self] raw in self?.setMicEnabled(raw) ?? false },
-                    onSnapshot: { [weak self] in self?.snapshotJPEG() },
-                    onDiag: { [weak self] in self?.diagnostics() ?? ["ok": false] },
-                    onRateControl: { [weak self] raw in self?.setRateControlMode(raw) ?? false }
-                )
-                srv.start()
-                self.api = srv
-                self.logEvent("start aplikacji + API 4700")
-            }
+            self.updateAPIListener()
         }
         sessionQueue.async { [weak self] in self?.startInternal() }
     }
@@ -528,12 +507,44 @@ final class CameraStream: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         }
     }
 
+    func setAPIEnabled(_ enabled: Bool) {
+        apiEnabled = enabled
+        UserDefaults.standard.set(enabled, forKey: "iriun.v2.apiEnabled")
+        updateAPIListener()
+    }
+
+    private func updateAPIListener() {
+        guard apiEnabled else {
+            api?.stop()
+            api = nil
+            return
+        }
+        if api != nil { return }
+        let srv = StatusAPI(
+            port: 4700,
+            snapshot: { [weak self] in self?.apiStatus() ?? ["ok": false] },
+            onTorch: { [weak self] raw in self?.torchCommand(raw) ?? false },
+            onBitrate: { [weak self] mbps in self?.runtimeBitrate(mbps) ?? false },
+            onStab: { [weak self] raw in self?.stabCommand(raw) ?? false },
+            onCamera: { [weak self] values in self?.cameraCommand(values) ?? false },
+            onKeyFrame: { [weak self] in self?.requestKeyFrame() ?? false },
+            onStream: { [weak self] raw in self?.streamCommand(raw) ?? false },
+            onSnapshot: { [weak self] in self?.snapshotJPEG() },
+            onDiag: { [weak self] in self?.diagnostics() ?? ["ok": false] },
+            onRateControl: { [weak self] raw in self?.setRateControlMode(raw) ?? false }
+        )
+        srv.start()
+        self.api = srv
+        self.logEvent("start aplikacji + API 4700")
+    }
+
     /// Testowa zmiana bitrate'u w locie (GET /bitrate?mbps=X).
     func runtimeBitrate(_ mbps: Double) -> Bool {
         guard mbps.isFinite, mbps >= 1, mbps <= 1000 else { return false }
         let bps = Int((mbps * 1_000_000).rounded())
         guard let enc = currentEncoder() else { return false }
         enc.setBitrate(bps)
+        DispatchQueue.main.async { [weak self] in self?.bitrateSummary = "\(Int(mbps)) Mb/s" }
         metricsLock.lock(); runtimeBitrateMbps = mbps; metricsLock.unlock()
         let modeKey = currentMode().key
         storeBitrateOverride(mbps, for: modeKey)
@@ -842,7 +853,9 @@ final class CameraStream: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
             "app": "IOSCAM",
             "version": "v2.1",
             "uptime": Int(Date().timeIntervalSince(startedAt)),
-            "streaming": isRunning(),
+            "streaming": isRunning() && (currentServer()?.shouldEncode() ?? false),
+            "captureRunning": isRunning(),
+            "transmissionPaused": !(currentServer()?.shouldEncode() ?? false),
             "stabilization": stabilization,
             "camera": cameraStatus,
             "dimmed": screenDimmed,
@@ -859,7 +872,7 @@ final class CameraStream: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
                 "codec": "HEVC",
                 "profile": "Main",
                 "pixelFormat": "420v",
-                "lowLatencyRateControl": true,
+            "lowLatencyRateControl": currentRateControlMode().hasPrefix("ll_"),
                 "maxInFlightFrames": 1,
                 "errors": eh["errors"] ?? 0,
                 "consecutiveErrors": eh["consecutiveErrors"] ?? 0,
@@ -879,7 +892,7 @@ final class CameraStream: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
                 "GET /camera (state) or /camera?zoom=X&focus=continuous|auto|locked&focusLens=0..1&exposure=continuous|auto|locked&exposureBias=X&wb=auto|locked&temperature=K&tint=X&torch=on|off&torchLevel=0..1&stabilization=MODE&hdr=on|off|auto&lowLight=on|off",
                 "GET /camera?resolution=720p30|720p60|1080p30|1080p60|4k30|4k60 (restartuje strumien; domyslny 1080p30 = 1920x1080@30 300 Mb/s, 720p30 = 1280x720@30 300 Mb/s, 720p60 = 1280x720@60 150 Mb/s, 1080p60 = 1920x1080@60 10 Mb/s, 4k = 4k60 3840x2160@60 5 Mb/s, 4k30 = 3840x2160@30 60 Mb/s)",
                 "GET /camera?reset=1", "GET /keyframe", "GET /stream?action=start|stop|restart",
-                "GET /mic?on=1 (mikrofon do sterownika Iriun jest zawsze wlaczony; wylaczenie zablokowane)",
+            "Mikrofon i API można włączać i wyłączać w ustawieniach aplikacji",
                 "TCP 4699: wideo HEVC 0x08/format 0x0A dla IriunCamPC (handshake v2 0x0E) i oryginalnego Iriun Webcam (legacy); TCP 4701: handshake 0x0E -> audio 0x0C (fallback 4699 tylko v2)",
             ],
         ]
@@ -961,6 +974,7 @@ final class CameraStream: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         let h = activeMode.height
         let f = activeMode.fps
         let activeMbps = effectiveBitrateMbps(for: activeMode)
+        DispatchQueue.main.async { [weak self] in self?.bitrateSummary = "\(Int(activeMbps)) Mb/s" }
         let bitrate = Int((activeMbps * 1_000_000).rounded())
         setRunning(true)
         guard ensureCameraPermission() else {
@@ -1145,7 +1159,8 @@ final class CameraStream: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
 
         // Najpierw watchdog (moze wymienic enkoder albo zlecic pelny restart), potem statystyki.
         let encHealth = currentEncoder()?.health() ?? [:]
-        runWatchdog(fpsCam: fpsCam, fpsEnc: fpsEnc, target: currentMode().fps, encHealth: encHealth)
+        let encoderExpected = currentServer()?.shouldEncode() ?? false
+        runWatchdog(fpsCam: fpsCam, fpsEnc: fpsEnc, target: currentMode().fps, encHealth: encHealth, encoderExpected: encoderExpected)
         let thermo: String
         switch ProcessInfo.processInfo.thermalState {
         case .nominal: thermo = "nominalna"
@@ -1203,6 +1218,7 @@ final class CameraStream: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
             micState = "oczekuje"
         }
         let lines = [
+            encoderExpected ? "Transmisja aktywna" : "Transmisja wstrzymana • oczekiwanie na jednego klienta",
             String(format: "FPS: %.1f / %d (kamera %.1f)", fpsEnc, targetFps, fpsCam),
             String(format: "Latencja app: %.0f ms", lat),
             String(format: "Enkoder: %.1f ms (max %.1f) • Wysyłka: %.2f ms • Klatka: %.0f kB", encodeMs, encodeMsMax, sendMs, frameKB),
@@ -1215,7 +1231,7 @@ final class CameraStream: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         DispatchQueue.main.async { [weak self] in self?.hudLines = lines }
     }
 
-    private func runWatchdog(fpsCam: Double, fpsEnc: Double, target: Int, encHealth: [String: Any]) {
+    private func runWatchdog(fpsCam: Double, fpsEnc: Double, target: Int, encHealth: [String: Any], encoderExpected: Bool) {
         guard isRunning() else { return }
         let now = ProcessInfo.processInfo.systemUptime
         let t = Double(max(1, target))
@@ -1234,13 +1250,15 @@ final class CameraStream: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         let sinceEnc = now - lastEncRestartAt
         let sinceFull = now - lastFullRestartAt
         // Enkoder zawieszony: kamera dostarcza klatki, ale z VT nie wychodzi prawie nic.
-        if fpsCam >= t * 0.4 && fpsEnc < t * 0.35 && sinceEnc > 4.0 {
+        if !encoderExpected {
+            watchdogStallSec = 0
+        } else if fpsCam >= t * 0.4 && fpsEnc < t * 0.35 && sinceEnc > 4.0 {
             watchdogStallSec += 1
         } else if fpsEnc >= t * 0.5 || fpsCam < t * 0.2 {
             watchdogStallSec = 0
         }
         // Kamera milczy (np. przerwanie sesji AVCapture) tylko wtedy, gdy aplikacja jest aktywna.
-        if active && fpsCam < t * 0.2 && fpsEnc < t * 0.2 && sinceFull > 15.0 {
+        if active && fpsCam < t * 0.2 && (!encoderExpected || fpsEnc < t * 0.2) && sinceFull > 15.0 {
             captureStallSec += 1
         } else {
             captureStallSec = 0
@@ -1248,7 +1266,7 @@ final class CameraStream: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         let stall = watchdogStallSec
         let capStall = captureStallSec
 
-        if consecutive >= 10 && sinceEnc > 2.0 {
+        if encoderExpected && consecutive >= 10 && sinceEnc > 2.0 {
             if recentCount >= 3 {
                 doFullRestart = true
                 reason = "powtarzane bledy VT (\(consecutive) z rzedu, \(recentCount) restartow w 60 s)"
@@ -1481,13 +1499,19 @@ final class CameraStream: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
     }
 
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
-        guard isRunning(), let enc = currentEncoder(), let pb = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        stateLock.lock()
+        let run = running
+        let enc = encoder
+        let srv = server
+        stateLock.unlock()
+        guard run, let enc, let pb = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
         metricsLock.lock(); capturedFrames += 1; metricsLock.unlock()
-        guard enc.tryAcquireSlot() else { return }
+        // Snapshot remains available through the API even while transmission is paused.
+        snapshotLock.lock(); latestPixelBuffer = pb; snapshotLock.unlock()
+        guard srv?.shouldEncode() == true, enc.tryAcquireSlot() else { return }
         let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
         let us = Int64((CMTimeGetSeconds(pts) * 1_000_000).rounded())
         let capturedNs = DispatchTime.now().uptimeNanoseconds
-        snapshotLock.lock(); latestPixelBuffer = pb; snapshotLock.unlock()
         enc.encode(pb, ptsUs: max(0, us), capturedNs: capturedNs)
     }
 
@@ -1549,7 +1573,7 @@ final class CameraStream: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         @unknown default: micAuth = "unknown"
         }
         checks["micPermission"] = micAuth == "granted"
-        if micAuth != "granted" { issues.append("Brak uprawnienia mikrofonu (\(micAuth))") }
+        if isMicWanted() && micAuth != "granted" { issues.append("Brak uprawnienia mikrofonu (\(micAuth))") }
 
         let streaming = isRunning()
         checks["streaming"] = streaming
@@ -1559,7 +1583,8 @@ final class CameraStream: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
         let m = lastMetrics
         metricsLock.unlock()
         let fpsEnc = (m["fpsEncoded"] as? Double) ?? 0
-        let fpsOk = streaming && fpsEnc >= Double(mode.fps) * 0.9
+        let encodingExpected = currentServer()?.shouldEncode() ?? false
+        let fpsOk = streaming && (!encodingExpected || fpsEnc >= Double(mode.fps) * 0.9)
         checks["fpsTarget"] = fpsOk
         if streaming && !fpsOk { issues.append(String(format: "FPS %.1f ponizej celu %d", fpsEnc, mode.fps)) }
 
@@ -1664,11 +1689,12 @@ final class CameraStream: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
 
         let micOk = isMicWanted() && (currentMic()?.isRunning ?? false)
         checks["microphoneRunning"] = micOk
-        if !micOk { issues.append("Mikrofon nie dziala") }
+        if isMicWanted() && !micOk { issues.append("Mikrofon nie dziala") }
 
         let clients = currentServer()?.clientInfos() ?? []
         let videoClients = clients.filter { ($0["video"] as? Bool) == true }.count
-        checks["clientConnected"] = videoClients > 0
+        checks["clientConnected"] = videoClients == 1
+        if videoClients > 1 { issues.append("Więcej niż jeden klient wideo") }
         if videoClients == 0 { issues.append("Brak klienta wideo (Iriun)") }
 
         return [
@@ -2020,25 +2046,37 @@ final class Encoder {
 
     private static func annexB(_ sb: CMSampleBuffer) -> Data? {
         guard let block = CMSampleBufferGetDataBuffer(sb) else { return nil }
-        var len = 0
-        var ptr: UnsafeMutablePointer<Int8>?
-        guard CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: nil, totalLengthOut: &len, dataPointerOut: &ptr) == kCMBlockBufferNoErr,
-              let ptr, len > 0 else { return nil }
-        let raw = UnsafeRawPointer(ptr)
-        // Rozmiar wyjścia = rozmiar wejścia (4-bajtowe długości zamieniamy na start code),
-        // więc rezerwujemy od razu całą pojemność – zero realokacji przy ~1,25 MB/klatkę.
-        var out = Data(capacity: len)
-        var pos = 0
-        while pos + 4 <= len {
-            let n = Int(UInt32(bigEndian: raw.load(fromByteOffset: pos, as: UInt32.self)))
-            pos += 4
-            if n <= 0 || pos + n > len { break }
-            out.append(contentsOf: Self.startCode)
-            let src = raw.advanced(by: pos).assumingMemoryBound(to: UInt8.self)
-            out.append(contentsOf: UnsafeBufferPointer(start: src, count: n))
-            pos += n
+        func convert(_ raw: UnsafeRawPointer, _ len: Int) -> Data? {
+            var out = Data(capacity: len)
+            var pos = 0
+            while pos + 4 <= len {
+                let bytes = raw.advanced(by: pos).assumingMemoryBound(to: UInt8.self)
+                let n = (Int(bytes[0]) << 24) | (Int(bytes[1]) << 16) | (Int(bytes[2]) << 8) | Int(bytes[3])
+                pos += 4
+                guard n > 0, n <= len - pos else { return nil }
+                out.append(contentsOf: Self.startCode)
+                let src = raw.advanced(by: pos).assumingMemoryBound(to: UInt8.self)
+                out.append(contentsOf: UnsafeBufferPointer(start: src, count: n))
+                pos += n
+            }
+            return pos == len && !out.isEmpty ? out : nil
         }
-        return out.isEmpty ? nil : out
+        var len = 0
+        var contiguous = 0
+        var ptr: UnsafeMutablePointer<Int8>?
+        if CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: &contiguous,
+                                      totalLengthOut: &len, dataPointerOut: &ptr) == noErr,
+           let ptr, len > 0, contiguous == len {
+            return convert(UnsafeRawPointer(ptr), len)
+        }
+        len = CMBlockBufferGetDataLength(block)
+        guard len > 0 else { return nil }
+        var copy = Data(count: len)
+        let result = copy.withUnsafeMutableBytes { bytes in
+            CMBlockBufferCopyDataBytes(block, atOffset: 0, dataLength: len, destination: bytes.baseAddress!)
+        }
+        guard result == noErr else { return nil }
+        return copy.withUnsafeBytes { bytes in convert(bytes.baseAddress!, len) }
     }
 
     private static let startCode: [UInt8] = [0, 0, 0, 1]
@@ -2081,6 +2119,7 @@ final class MicrophoneCapture {
     private var engine: AVAudioEngine?
     private var converter: AVAudioConverter?
     private var converterInFormat: AVAudioFormat?
+    private var outputBuffer: AVAudioPCMBuffer?
     private var running = false
     private var chunks = 0
     private var packets = 0
@@ -2189,6 +2228,7 @@ final class MicrophoneCapture {
         running = false
         converter = nil
         converterInFormat = nil
+        outputBuffer = nil
         level = 0
         lock.unlock()
         if let eng {
@@ -2208,9 +2248,17 @@ final class MicrophoneCapture {
         }
         let ratio = 48000.0 / max(1.0, inFmt.sampleRate)
         let outCap = AVAudioFrameCount(Double(inFrames) * ratio) + 64
-        guard let out = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outCap) else {
-            lock.unlock(); return
+        let out: AVAudioPCMBuffer
+        if let cached = outputBuffer, cached.frameCapacity >= outCap {
+            out = cached
+        } else {
+            guard let allocated = AVAudioPCMBuffer(pcmFormat: targetFormat, frameCapacity: outCap) else {
+                lock.unlock(); return
+            }
+            outputBuffer = allocated
+            out = allocated
         }
+        out.frameLength = 0
         var supplied = false
         var err: NSError?
         let status = conv.convert(to: out, error: &err) { _, outStatus in
@@ -2269,6 +2317,33 @@ final class IriunServer {
     private let pendingFrameLock = UnfairLock()
     private var pendingFrame: Frame?
     private var frameDeliveryScheduled = false
+    private let gateLock = UnfairLock()
+    private var videoAllowed = false
+
+    func shouldEncode() -> Bool {
+        gateLock.lock(); defer { gateLock.unlock() }; return videoAllowed
+    }
+
+    // Connection state is confined to the server queue.
+    private func updateClientGate() {
+        let allowed = StreamPolicy.allowsTransmission(
+            running: running, videoConnections: clients.count,
+            videoStarted: clients.first?.isVideoActive ?? false
+        )
+        gateLock.lock()
+        let changed = videoAllowed != allowed
+        videoAllowed = allowed
+        gateLock.unlock()
+        if changed {
+            if allowed {
+                clients[0].requireKeyFrame()
+                onKeyFrame()
+                onEvent("transmisja wznowiona")
+            } else {
+                onEvent(clients.count > 1 ? "transmisja wstrzymana: wielu klientów" : "transmisja wstrzymana")
+            }
+        }
+    }
 
     init(
         width: Int, height: Int, fps: Int,
@@ -2318,6 +2393,7 @@ final class IriunServer {
                 conn.start(queue: self.queue)
                 let c = Client(conn: conn, server: self)
                 self.clients.append(c)
+                self.updateClientGate()
                 c.start()
                 self.onEvent("klient polaczony: \(String(describing: conn.endpoint))")
             }
@@ -2357,6 +2433,7 @@ final class IriunServer {
     func stop() {
         queue.sync {
             running = false
+            updateClientGate()
             let old = clients
             clients.removeAll()
             old.forEach { $0.stop() }
@@ -2390,17 +2467,17 @@ final class IriunServer {
     func sendAudio(pcm: Data, pts: Float) {
         guard !pcm.isEmpty else { return }
         queue.async { [weak self] in
-            guard let self, self.running else { return }
+            guard let self, self.running, self.shouldEncode(), let video = self.clients.first else { return }
             self.audioChunksTotal &+= 1
             self.audioBytesTotal &+= UInt64(pcm.count)
             // Bez alokacji tablicy filter() na każdy fragment audio (~50 razy/s).
             var delivered = false
-            for c in self.audioClients where c.isV2 {
+            if let host = video.peerHost, let c = self.audioClients.first(where: { $0.isV2 && $0.peerHost == host }) {
                 c.sendAudio(pcm: pcm, pts: pts)
                 delivered = true
             }
             if !delivered {
-                for c in self.clients { c.sendAudio(pcm: pcm, pts: pts) }
+                video.sendAudio(pcm: pcm, pts: pts)
             }
         }
     }
@@ -2418,13 +2495,14 @@ final class IriunServer {
             pendingFrameLock.unlock()
 
             guard let frame else { return }
-            clients.forEach { $0.send(frame) }
+            if shouldEncode(), clients.count == 1 { clients[0].send(frame) }
         }
     }
 
     fileprivate func closed(_ c: Client) {
         onEvent("klient rozlaczony: \(c.peerInfo())")
         clients.removeAll { $0 === c }
+        updateClientGate()
     }
 
     fileprivate func audioClosed(_ c: AudioClient) {
@@ -2452,6 +2530,11 @@ final class IriunServer {
     fileprivate func put32(_ d: inout Data, _ v: UInt32) {
         var le = v.littleEndian
         withUnsafeBytes(of: &le) { d.append(contentsOf: $0) }
+    }
+
+    fileprivate static func host(of connection: NWConnection) -> String? {
+        if case let .hostPort(host, _) = connection.endpoint { return String(describing: host) }
+        return nil
     }
 
     fileprivate final class Client {
@@ -2485,6 +2568,9 @@ final class IriunServer {
              "audioJoined": video, "audioPackets": audioPacketsSent, "audioInFlight": audioInFlight]
         }
 
+        var peerHost: String? { IriunServer.host(of: conn) }
+        var isVideoActive: Bool { video && !stopped }
+        func requireKeyFrame() { waitKey = true }
         func peerInfo() -> String { peer }
 
         func start() {
@@ -2504,7 +2590,7 @@ final class IriunServer {
             server.closed(self)
         }
 
-        private func rawSend(_ d: Data, measure: Bool = false, capturedNs: UInt64 = 0, audio: Bool = false) {
+        private func rawSend(_ d: Data, measure: Bool = false, capturedNs: UInt64 = 0, audio: Bool = false, measureBytes: Int? = nil) {
             if stopped { return }
             let start = DispatchTime.now().uptimeNanoseconds
             conn.send(content: d, completion: .contentProcessed { [weak self] err in
@@ -2524,7 +2610,7 @@ final class IriunServer {
                         self.stop()
                         return
                     }
-                    if measure { self.server.noteWrite(duration: duration, bytes: d.count, latencyMs: latencyMs) }
+                    if measure { self.server.noteWrite(duration: duration, bytes: measureBytes ?? d.count, latencyMs: latencyMs) }
                 }
             })
         }
@@ -2561,25 +2647,37 @@ final class IriunServer {
             // Twardy limit kolejki: nie pozwalamy rosnać opoznieniu (bufor bloat).
             // Przy zapchaniu pomijamy klatki do najblizszej klatki kluczowej (wymuszanej od razu).
             if inFlightFrames >= maxInFlightFrames {
-                waitKey = true
-                server.onKeyFrame()
+                if !waitKey {
+                    waitKey = true
+                    server.onKeyFrame()
+                }
                 return
             }
             if base < 0 { base = f.ptsUs }
             let cfg: Data? = f.key ? f.config : nil
             let cfgCount = cfg?.count ?? 0
             let total = 8 + cfgCount + f.data.count
-            // Jeden pakiet na klatkę (jeden sendmsg) – szybsze niż dwa osobne wysłania nagłówka i payloadu.
-            var p = Data(capacity: total)
+            guard total <= 0xFF_FFFF else {
+                waitKey = true
+                server.onKeyFrame()
+                return
+            }
+            // TCP jest strumieniem. Wysyłamy nagłówek i dane razem w batch,
+            // bez kopiowania całej klatki do drugiego bufora.
+            var p = Data(capacity: 8 + cfgCount)
             p.append(UInt8(total & 0xff)); p.append(UInt8((total >> 8) & 0xff)); p.append(UInt8((total >> 16) & 0xff))
             p.append(0x08)
             let sec = Float(max(0, Double(f.ptsUs - base) / 1_000_000))
             server.put32(&p, sec.bitPattern)
             if let cfg, cfgCount > 0 { p.append(cfg) }
-            p.append(f.data)
             framesSent += 1
             inFlightFrames += 1
-            rawSend(p, measure: true, capturedNs: f.capturedNs)
+            conn.batch {
+                conn.send(content: p, completion: .contentProcessed { [weak self] err in
+                    if err != nil { self?.queue.async { [weak self] in self?.stop() } }
+                })
+                rawSend(f.data, measure: true, capturedNs: f.capturedNs, measureBytes: total)
+            }
         }
 
         private func receive() {
@@ -2618,7 +2716,7 @@ final class IriunServer {
                     if !v2 {
                         server.onEvent("klient legacy (Iriun Webcam): start wideo \(peer)")
                     }
-                    server.onKeyFrame()
+                    server.updateClientGate()
                 }
             }
         }
@@ -2637,7 +2735,8 @@ final class IriunServer {
         private var audioPacketsSent = 0
         private let maxAudioInFlight = 6
 
-        var isV2: Bool { v2 }
+        var isV2: Bool { v2 && !stopped }
+        var peerHost: String? { IriunServer.host(of: conn) }
 
         init(conn: NWConnection, server: IriunServer) {
             self.conn = conn
@@ -2735,7 +2834,6 @@ final class StatusAPI {
     private let onCamera: ([String: String]) -> Bool
     private let onKeyFrame: () -> Bool
     private let onStream: (String) -> Bool
-    private let onMic: (String) -> Bool
     private let onSnapshot: () -> Data?
     private let onDiag: () -> [String: Any]
     private let onRateControl: (String) -> Bool
@@ -2751,7 +2849,6 @@ final class StatusAPI {
         onCamera: @escaping ([String: String]) -> Bool,
         onKeyFrame: @escaping () -> Bool,
         onStream: @escaping (String) -> Bool,
-        onMic: @escaping (String) -> Bool,
         onSnapshot: @escaping () -> Data?,
         onDiag: @escaping () -> [String: Any],
         onRateControl: @escaping (String) -> Bool
@@ -2764,7 +2861,6 @@ final class StatusAPI {
         self.onCamera = onCamera
         self.onKeyFrame = onKeyFrame
         self.onStream = onStream
-        self.onMic = onMic
         self.onSnapshot = onSnapshot
         self.onDiag = onDiag
         self.onRateControl = onRateControl
@@ -2886,11 +2982,6 @@ final class StatusAPI {
                 } else if path == "/stream" {
                     let action = Self.queryParams(from: target)["action"] ?? ""
                     let ok = self.onStream(action)
-                    status = ok ? "200 OK" : "400 Bad Request"
-                    body = Data("{\"ok\":\(ok ? "true" : "false")}".utf8)
-                } else if path == "/mic" {
-                    let raw = Self.queryParams(from: target)["on"] ?? "toggle"
-                    let ok = self.onMic(raw)
                     status = ok ? "200 OK" : "400 Bad Request"
                     body = Data("{\"ok\":\(ok ? "true" : "false")}".utf8)
                 } else {
