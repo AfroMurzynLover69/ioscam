@@ -1218,7 +1218,7 @@ final class CameraStream: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
             micState = "oczekuje"
         }
         let lines = [
-            encoderExpected ? "Transmisja aktywna" : "Transmisja wstrzymana • oczekiwanie na jednego klienta",
+            encoderExpected ? "Transmisja aktywna" : "Transmisja wstrzymana • brak klientów wideo",
             String(format: "FPS: %.1f / %d (kamera %.1f)", fpsEnc, targetFps, fpsCam),
             String(format: "Latencja app: %.0f ms", lat),
             String(format: "Enkoder: %.1f ms (max %.1f) • Wysyłka: %.2f ms • Klatka: %.0f kB", encodeMs, encodeMsMax, sendMs, frameKB),
@@ -1693,8 +1693,7 @@ final class CameraStream: NSObject, ObservableObject, AVCaptureVideoDataOutputSa
 
         let clients = currentServer()?.clientInfos() ?? []
         let videoClients = clients.filter { ($0["video"] as? Bool) == true }.count
-        checks["clientConnected"] = videoClients == 1
-        if videoClients > 1 { issues.append("Więcej niż jeden klient wideo") }
+        checks["clientConnected"] = videoClients > 0
         if videoClients == 0 { issues.append("Brak klienta wideo (Iriun)") }
 
         return [
@@ -2319,28 +2318,61 @@ final class IriunServer {
     private var frameDeliveryScheduled = false
     private let gateLock = UnfairLock()
     private var videoAllowed = false
+    // Access only on the server queue.
+    private var activeClients: [Client] = []
+    private var audioRecipients: [AudioClient] = []
+    private var audioFallback: [Client] = []
+    private var lastKeyRequest: UInt64 = 0
+    private var keyRequestScheduled = false
 
     func shouldEncode() -> Bool {
         gateLock.lock(); defer { gateLock.unlock() }; return videoAllowed
     }
 
     // Connection state is confined to the server queue.
-    private func updateClientGate() {
-        let allowed = StreamPolicy.allowsTransmission(
-            running: running, videoConnections: clients.count,
-            videoStarted: clients.first?.isVideoActive ?? false
-        )
+    private func updateClients() {
+        let active = clients.filter { $0.isVideoActive }
+        let allowed = running && !active.isEmpty
+        let newClients = active.filter { client in !activeClients.contains { $0 === client } }
+        activeClients = active
+        updateAudioRoutes()
         gateLock.lock()
-        let changed = videoAllowed != allowed
         videoAllowed = allowed
         gateLock.unlock()
-        if changed {
-            if allowed {
-                clients[0].requireKeyFrame()
-                onKeyFrame()
-                onEvent("transmisja wznowiona")
-            } else {
-                onEvent(clients.count > 1 ? "transmisja wstrzymana: wielu klientów" : "transmisja wstrzymana")
+        if allowed && !newClients.isEmpty {
+            newClients.forEach { $0.requireKeyFrame() }
+            requestKeyFrameSoon()
+        }
+    }
+
+    private func updateAudioRoutes() {
+        let hosts = Set(activeClients.compactMap { $0.peerHost })
+        audioRecipients = audioClients.filter { client in
+            guard client.isV2, let host = client.peerHost else { return false }
+            return hosts.contains(host)
+        }
+        let dedicatedHosts = Set(audioRecipients.compactMap { $0.peerHost })
+        audioFallback = activeClients.filter { client in
+            guard let host = client.peerHost else { return true }
+            return !dedicatedHosts.contains(host)
+        }
+    }
+
+    // Coalesce requests so a slow receiver cannot continuously force keyframes.
+    fileprivate func requestKeyFrameSoon() {
+        let now = DispatchTime.now().uptimeNanoseconds
+        let interval: UInt64 = 500_000_000
+        if lastKeyRequest == 0 || now &- lastKeyRequest >= interval {
+            lastKeyRequest = now
+            onKeyFrame()
+        } else if !keyRequestScheduled {
+            keyRequestScheduled = true
+            queue.asyncAfter(deadline: .now() + .nanoseconds(Int(interval - (now &- lastKeyRequest)))) { [weak self] in
+                guard let self else { return }
+                self.keyRequestScheduled = false
+                guard self.running, !self.activeClients.isEmpty else { return }
+                self.lastKeyRequest = DispatchTime.now().uptimeNanoseconds
+                self.onKeyFrame()
             }
         }
     }
@@ -2393,7 +2425,7 @@ final class IriunServer {
                 conn.start(queue: self.queue)
                 let c = Client(conn: conn, server: self)
                 self.clients.append(c)
-                self.updateClientGate()
+                self.updateClients()
                 c.start()
                 self.onEvent("klient polaczony: \(String(describing: conn.endpoint))")
             }
@@ -2433,7 +2465,7 @@ final class IriunServer {
     func stop() {
         queue.sync {
             running = false
-            updateClientGate()
+            updateClients()
             let old = clients
             clients.removeAll()
             old.forEach { $0.stop() }
@@ -2467,18 +2499,11 @@ final class IriunServer {
     func sendAudio(pcm: Data, pts: Float) {
         guard !pcm.isEmpty else { return }
         queue.async { [weak self] in
-            guard let self, self.running, self.shouldEncode(), let video = self.clients.first else { return }
+            guard let self, self.running, self.shouldEncode() else { return }
             self.audioChunksTotal &+= 1
             self.audioBytesTotal &+= UInt64(pcm.count)
-            // Bez alokacji tablicy filter() na każdy fragment audio (~50 razy/s).
-            var delivered = false
-            if let host = video.peerHost, let c = self.audioClients.first(where: { $0.isV2 && $0.peerHost == host }) {
-                c.sendAudio(pcm: pcm, pts: pts)
-                delivered = true
-            }
-            if !delivered {
-                video.sendAudio(pcm: pcm, pts: pts)
-            }
+            for client in self.audioRecipients { client.sendAudio(pcm: pcm, pts: pts) }
+            for client in self.audioFallback { client.sendAudio(pcm: pcm, pts: pts) }
         }
     }
 
@@ -2487,27 +2512,25 @@ final class IriunServer {
     }
 
     private func deliverLatestFrames() {
-        while true {
-            pendingFrameLock.lock()
-            let frame = pendingFrame
-            pendingFrame = nil
-            if frame == nil { frameDeliveryScheduled = false }
-            pendingFrameLock.unlock()
-
-            guard let frame else { return }
-            if shouldEncode(), clients.count == 1 { clients[0].send(frame) }
-        }
+        pendingFrameLock.lock()
+        let frame = pendingFrame
+        pendingFrame = nil
+        frameDeliveryScheduled = false
+        pendingFrameLock.unlock()
+        guard let frame, shouldEncode() else { return }
+        for client in activeClients { client.send(frame) }
     }
 
     fileprivate func closed(_ c: Client) {
         onEvent("klient rozlaczony: \(c.peerInfo())")
         clients.removeAll { $0 === c }
-        updateClientGate()
+        updateClients()
     }
 
     fileprivate func audioClosed(_ c: AudioClient) {
         onEvent("klient audio rozlaczony: \(c.peerInfo())")
         audioClients.removeAll { $0 === c }
+        updateAudioRoutes()
     }
 
     fileprivate func formatPacket() -> Data {
@@ -2645,12 +2668,9 @@ final class IriunServer {
                 waitKey = false
             }
             // Twardy limit kolejki: nie pozwalamy rosnać opoznieniu (bufor bloat).
-            // Przy zapchaniu pomijamy klatki do najblizszej klatki kluczowej (wymuszanej od razu).
+            // Wolny klient czeka na kolejną okresową klatkę kluczową.
             if inFlightFrames >= maxInFlightFrames {
-                if !waitKey {
-                    waitKey = true
-                    server.onKeyFrame()
-                }
+                waitKey = true
                 return
             }
             if base < 0 { base = f.ptsUs }
@@ -2659,7 +2679,6 @@ final class IriunServer {
             let total = 8 + cfgCount + f.data.count
             guard total <= 0xFF_FFFF else {
                 waitKey = true
-                server.onKeyFrame()
                 return
             }
             // TCP jest strumieniem. Wysyłamy nagłówek i dane razem w batch,
@@ -2716,7 +2735,7 @@ final class IriunServer {
                     if !v2 {
                         server.onEvent("klient legacy (Iriun Webcam): start wideo \(peer)")
                     }
-                    server.updateClientGate()
+                    server.updateClients()
                 }
             }
         }
@@ -2799,6 +2818,7 @@ final class IriunServer {
                 buf.removeFirst(len)
                 if type == 0x0E, !v2 {
                     v2 = true
+                    server.updateAudioRoutes()
                     server.onEvent("v2 handshake audio: \(peer)")
                 }
             }

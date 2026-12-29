@@ -10,7 +10,7 @@ Standalone iOS camera streamer for Iriun Webcam.
 - Compatibility: works with both our `pc/IriunCamPC` receiver (handshake v2, camera + microphone) and the original **Iriun Webcam** PC client (legacy protocol, video only; audio `0x0C` is sent only to v2 clients)
 - Native iOS camera image processing only: no software beauty filters, frames go straight from the camera to the HEVC encoder
 - HTTP command API on port 4700, enabled by default and switchable in Settings (no web panel)
-- One video connection is allowed. With zero or multiple video connections, encoding and audio transmission pause. The stream resumes with a keyframe when exactly one started video session remains. The separate audio connection is not counted as another video client.
+- Multiple video clients are supported. Video is encoded once and shared across receivers. Each receiver has a bounded send queue; slow receivers may skip frames until the next keyframe. Encoding is idle when there are no video receivers. Network bandwidth still grows with the number of receivers.
 
 Exposure, focus and white balance are left to iOS native automatic modes (the app does not force EV bias, HDR or face-driven AE). Manual overrides are still available through the local API, e.g. `GET /camera?exposureBias=-0.3` if highlights need protection; their state is visible in `GET /status` under `camera`.
 
@@ -54,9 +54,3 @@ bash scripts/build.sh
 ```
 
 The build script writes `xtool/IOSCAM.ipa`. Build output and the IPA are ignored by Git.
-To run the client policy checks with Swift installed, run
-
-```bash
-swiftc -parse-as-library Sources/IOSCAM/StreamPolicy.swift scripts/test_stream_policy.swift -o /tmp/ioscam-policy-test
-/tmp/ioscam-policy-test
-```
