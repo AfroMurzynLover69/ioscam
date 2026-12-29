@@ -2315,6 +2315,7 @@ final class IriunServer {
     // falls behind, replace it with the newest frame instead of building delay.
     private let pendingFrameLock = UnfairLock()
     private var pendingFrame: Frame?
+    private var pendingDiscontinuity = false
     private var frameDeliveryScheduled = false
     private let gateLock = UnfairLock()
     private var videoAllowed = false
@@ -2361,7 +2362,7 @@ final class IriunServer {
     // Coalesce requests so a slow receiver cannot continuously force keyframes.
     fileprivate func requestKeyFrameSoon() {
         let now = DispatchTime.now().uptimeNanoseconds
-        let interval: UInt64 = 500_000_000
+        let interval: UInt64 = 1_000_000_000
         if lastKeyRequest == 0 || now &- lastKeyRequest >= interval {
             lastKeyRequest = now
             onKeyFrame()
@@ -2481,6 +2482,7 @@ final class IriunServer {
 
     func send(_ frame: Frame) {
         pendingFrameLock.lock()
+        if pendingFrame != nil { pendingDiscontinuity = true }
         pendingFrame = frame
         guard !frameDeliveryScheduled else {
             pendingFrameLock.unlock()
@@ -2514,10 +2516,16 @@ final class IriunServer {
     private func deliverLatestFrames() {
         pendingFrameLock.lock()
         let frame = pendingFrame
+        let discontinuity = pendingDiscontinuity
         pendingFrame = nil
+        pendingDiscontinuity = false
         frameDeliveryScheduled = false
         pendingFrameLock.unlock()
         guard let frame, shouldEncode() else { return }
+        if discontinuity && !frame.key {
+            for client in activeClients { client.requireKeyFrame() }
+            requestKeyFrameSoon()
+        }
         for client in activeClients { client.send(frame) }
     }
 
@@ -2574,7 +2582,8 @@ final class IriunServer {
         private var buf = Data()
         private var framesSent = 0
         private var inFlightFrames = 0
-        private let maxInFlightFrames = 1
+        private let maxInFlightFrames = 6
+        private var skippedFrames = 0
         private var audioInFlight = 0
         private var audioPacketsSent = 0
         private let maxAudioInFlight = 4
@@ -2588,6 +2597,7 @@ final class IriunServer {
 
         func info() -> [String: Any] {
             ["peer": peer, "v2": v2, "video": video, "sentFrames": framesSent, "inFlight": inFlightFrames,
+             "waitingForKeyframe": waitKey, "skippedFrames": skippedFrames, "maxInFlight": maxInFlightFrames,
              "audioJoined": video, "audioPackets": audioPacketsSent, "audioInFlight": audioInFlight]
         }
 
@@ -2621,20 +2631,20 @@ final class IriunServer {
                 let nowNs = DispatchTime.now().uptimeNanoseconds
                 let duration = Double(nowNs &- start) / 1_000_000_000.0
                 let latencyMs = capturedNs > 0 ? Double(nowNs &- capturedNs) / 1_000_000.0 : duration * 1000.0
-                self.queue.async {
-                    if measure {
-                        self.inFlightFrames = max(0, self.inFlightFrames - 1)
+                // NWConnection callbacks run on the server queue.
+                if measure {
+                    self.inFlightFrames = max(0, self.inFlightFrames - 1)
+                    if self.waitKey && self.inFlightFrames == 0 && !self.stopped {
+                        self.server.requestKeyFrameSoon()
                     }
-                    if audio {
-                        self.audioInFlight = max(0, self.audioInFlight - 1)
-                    }
-                    if err != nil {
-                        if measure { self.server.noteWriteFailure() }
-                        self.stop()
-                        return
-                    }
-                    if measure { self.server.noteWrite(duration: duration, bytes: measureBytes ?? d.count, latencyMs: latencyMs) }
                 }
+                if audio { self.audioInFlight = max(0, self.audioInFlight - 1) }
+                if err != nil {
+                    if measure { self.server.noteWriteFailure() }
+                    self.stop()
+                    return
+                }
+                if measure { self.server.noteWrite(duration: duration, bytes: measureBytes ?? d.count, latencyMs: latencyMs) }
             })
         }
 
@@ -2664,13 +2674,14 @@ final class IriunServer {
         func send(_ f: Frame) {
             if stopped || !video { return }
             if waitKey {
-                if !f.key { return }
+                if !f.key { skippedFrames += 1; return }
                 waitKey = false
             }
             // Twardy limit kolejki: nie pozwalamy rosnać opoznieniu (bufor bloat).
             // Wolny klient czeka na kolejną okresową klatkę kluczową.
             if inFlightFrames >= maxInFlightFrames {
                 waitKey = true
+                skippedFrames += 1
                 return
             }
             if base < 0 { base = f.ptsUs }
