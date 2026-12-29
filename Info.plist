@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDisplayName</key>
+	<string>IOSCAM</string>
+	<key>NSCameraUsageDescription</key>
+	<string>Aplikacja używa kamery, aby wysyłać obraz do Iriun Webcam.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Aplikacja używa mikrofonu, aby wysyłać dźwięk do wirtualnego mikrofonu Iriun Webcam.</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Aplikacja łączy się z Iriun Webcam w lokalnej sieci Wi-Fi.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_iriunwebcam._tcp</string>
+	</array>
+	<key>UISupportedInterfaceOrientations</key>
+	<array>
+		<string>UIInterfaceOrientationLandscapeLeft</string>
+		<string>UIInterfaceOrientationLandscapeRight</string>
+	</array>
+	<key>UIRequiresFullScreen</key>
+	<true/>
+	<key>UIStatusBarHidden</key>
+	<true/>
+</dict>
+</plist>
